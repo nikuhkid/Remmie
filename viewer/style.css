@@ -273,3 +273,10 @@ body.breach-locked:has(#breach-outcome:not([hidden])) { overflow: hidden; }
 #breach-gate #breach-circuit .title-row{margin-top:20px;margin-bottom:20px}
 #breach-gate #breach-circuit h1{min-width:0}
 @media(max-width:480px){#breach-gate .breach-dim{display:inline}#breach-gate #breach-circuit .masthead{font-size:10px}#breach-gate #breach-circuit h1{font-size:23px}}
+
+.connection-help[hidden], .connection-help [hidden] { display:none !important; }
+.connection-help { max-width:48rem; margin:1rem auto 0; padding:1rem; border:1px solid #526477; border-radius:.7rem; background:#14202b; color:#e5edf5; overflow-wrap:anywhere; }
+.connection-help p { line-height:1.5; margin:.65rem 0; }
+.connection-help-actions { display:flex; gap:.8rem; align-items:center; flex-wrap:wrap; }
+.connection-help-actions a { color:#8bdbc7; padding:.6rem 0; }
+body.connected .connection-help { display:none; }

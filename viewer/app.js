@@ -809,8 +809,8 @@ function desktopControls(session) {
   document.querySelector("#input-probe").disabled = !connected || !features.inputProbe || !!session.handoverFrom || !!session.pendingControl || !!session.probing;
   fullscreenButton.disabled = !connected || !workspace.requestFullscreen;
   releaseButton.disabled = !connected;
-  relativeButton.disabled = !inputAvailable || !features.relativeMouse || !video.requestPointerLock;
-  shortcutSelect.disabled = shortcutButton.disabled = !inputAvailable || !features.shortcuts;
+  relativeButton.disabled = !inputAvailable || session.permissions?.mouse === false || !features.relativeMouse || !video.requestPointerLock;
+  shortcutSelect.disabled = shortcutButton.disabled = !inputAvailable || session.permissions?.keyboard === false || !features.shortcuts;
   clipboardToggle.disabled = !connected || !features.clipboard;
   clipboardSend.disabled = clipboardGet.disabled = !connected || !features.clipboard || !!session.pendingControl;
   monitorSelect.disabled = !connected || !session.displays?.length || !!session.pendingControl;
@@ -852,7 +852,7 @@ function stopCapture(session) {
 }
 
 async function captureKeyboard() {
-  if (document.fullscreenElement !== workspace || !navigator.keyboard?.lock || !inputSession() || inputSession().permissions?.keyboard === false) return false;
+  if (document.fullscreenElement !== workspace || !navigator.keyboard?.lock || !inputSession() || inputSession().permissions?.keyboard === false || inputSession().inputOptions?.immersiveKeyboard === false || inputSession().features?.immersiveKeyboard === false) return false;
   const version = captureVersion, attempt = ++keyboardAttempt;
   try {
     await navigator.keyboard.lock();
@@ -872,7 +872,7 @@ async function captureKeyboard() {
 
 async function captureMouse(raw = true) {
   const session = inputSession();
-  if (!session || !session.features.relativeMouse || session.permissions?.mouse === false || !video.requestPointerLock) return false;
+  if (!session || !session.features.relativeMouse || session.permissions?.mouse === false || session.inputOptions?.immersiveMouse === false || !video.requestPointerLock) return false;
   const version = captureVersion;
   captureFailure = null;
   mouseCaptureWanted = true;
@@ -925,6 +925,50 @@ function completeControl(session) {
     session.restoreResolution = null;
     requestControl(session, {type: "video-settings", resolution});
   }
+}
+
+const RemmieInputPolicy = (() => {
+  function permits(session, message) {
+    const kind=message.type, p=session.permissions || {}, options=session.inputOptions || {};
+    if (['key','shortcut','text-input'].includes(kind))
+      return p.keyboard !== false && (kind !== 'shortcut' || options.immersiveKeyboard !== false);
+    if (['move','relative-move','button','wheel'].includes(kind))
+      return p.mouse !== false && (!(kind === 'relative-move' || message.relative === true) || options.immersiveMouse !== false);
+    return true; // Release, heartbeat and other non-input controls remain usable.
+  }
+  return { permits };
+})();
+
+const RemmieConnectionHelp = (() => {
+  function describe(address, error) {
+    // Fetch does not expose whether TLS, routing or a browser policy failed.
+    if (error?.name !== 'TypeError') return null;
+    let url; try { url = new URL(address); } catch { return null; }
+    if (url.protocol !== 'https:') return null;
+    const host = url.hostname.toLowerCase(), parts = host.split('.');
+    const ipv4 = parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && +p <= 255);
+    const [a,b] = parts.map(Number);
+    const tailnetRange = ipv4 && a === 100 && b >= 64 && b <= 127;
+    const privateCertificate = host === 'localhost' || host === '[::1]' || ipv4 &&
+      (a === 10 || a === 127 || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31 || a === 169 && b === 254 || tailnetRange);
+    return { origin:url.origin, privateCertificate, tailnetRange };
+  }
+  return { describe };
+})();
+
+function hideConnectionHelp() {
+  const box = document.querySelector('#connection-help');
+  if (box) box.hidden = true;
+}
+
+function showConnectionHelp(address, error) {
+  const help = RemmieConnectionHelp.describe(address, error);
+  const box = document.querySelector('#connection-help');
+  if (!help || !box) return;
+  const link = box.querySelector('a'); link.href = help.origin + '/';
+  box.querySelector('[data-certificate-help]').hidden = !help.privateCertificate;
+  box.querySelector('[data-tailnet-help]').hidden = !help.tailnetRange;
+  box.hidden = false;
 }
 
 function signalingBase(value) {
@@ -1077,12 +1121,15 @@ function av1OfferLevel(offer, level) {
 }
 
 async function requestJSON(base, path, options) {
-  const response = await fetch(new URL(path, base), {
-    cache: "no-store",
-    credentials: "omit",
-    redirect: "error",
-    ...options,
-  });
+  let response;
+  try {
+    response = await fetch(new URL(path, base), {
+      cache: "no-store", credentials: "omit", redirect: "error", ...options,
+    });
+  } catch (error) {
+    showConnectionHelp(base, error);
+    throw error;
+  }
   const payload = await response.json().catch(() => null);
   if (!response.ok || !payload) {
     const detail = !document.body.classList.contains("connected") && response.status === 409
@@ -1096,6 +1143,7 @@ async function requestJSON(base, path, options) {
 }
 
 function send(session, message) {
+  if (session && !RemmieInputPolicy.permits(session,message)) return false;
   if (session?.channel?.readyState !== "open") return false;
   if (session.features?.pointerState && ["move","relative-move"].includes(message.type) && session.pointerChannel?.readyState === "open") {
     session.pointer ||= {epoch:crypto.randomUUID(),seq:0,totalX:0,totalY:0};
@@ -1777,6 +1825,7 @@ async function connect(password, intent = null, previous = null) {
         applyModeDetails(session, message);
         session.canInput = message.input === true;
         session.permissions=message.permissions || {};
+        session.inputOptions=message.inputOptions || {};
         session.features = message.features || {};
         connectionAttempt(session,'authenticated');
         syncRelativeCursor(session);
@@ -1866,10 +1915,15 @@ async function connect(password, intent = null, previous = null) {
         session.hostTimings = message.timings || null;
       } else if (message?.type === "permissions" && session.authorized) {
         const p=message.permissions;
+        const inputChanged=['keyboard','mouse'].some(key=>p[key]!==session.permissions?.[key]) ||
+          ['immersiveKeyboard','immersiveMouse'].some(key=>message.inputOptions?.[key]!==undefined && message.inputOptions[key]!==session.inputOptions?.[key]);
+        if(inputChanged) stopCapture(session);
         if (!p.keyboard) mobileUI?.keyboard.stop(true);
         releaseInput(session);
         session.canInput=!!(p.keyboard || p.mouse);
         session.permissions=p;
+        session.inputOptions=message.inputOptions || session.inputOptions || {};
+        Object.assign(session.features,message.inputFeatures || {});
         session.features.clipboardSync=session.features.clipboard=!!p.clipboard;
         session.features.audio=!!p.sound;
         session.features.files=!!(p.uploads || p.downloads) && ["general","office"].includes(session.profile);
@@ -2047,6 +2101,7 @@ function showDesktop(session) {
   clearTimeout(session.disconnectTimer);
   session.disconnectTimer = null;
   session.intent.attempt = 0;
+  hideConnectionHelp();
   empty.hidden = true;
   empty.textContent="";
   video.classList.remove("display-recovering");
@@ -2072,6 +2127,7 @@ video.addEventListener("playing", () => {
 
 form.addEventListener("submit", event => {
   event.preventDefault();
+  hideConnectionHelp();
   const value = passwordField.value;
   if (Array.from(value).length < 8 || new TextEncoder().encode(value).length > 256) {
     show("Use the password set on the host. It must be at least eight characters.", "error");
@@ -2084,6 +2140,7 @@ form.addEventListener("submit", event => {
   connect(value);
 });
 function disconnectSession() {
+  hideConnectionHelp();
   if (active) finish(active, "Disconnected.", "idle", true);
   else {
     forgetConnection();
@@ -2152,7 +2209,7 @@ function syncPointerButtons(session, event, relative, position) {
 video.addEventListener("pointermove", event => {
   if (event.pointerType === "touch") return;
   const session = inputSession();
-  if (!session || document.activeElement !== video) return;
+  if (!session || session.permissions?.mouse === false || document.activeElement !== video) return;
   const relative = document.pointerLockElement === video;
   if (session.buttons.size) {
     if (event.pointerId !== session.buttonPointerId) return;
@@ -2187,7 +2244,7 @@ video.addEventListener("pointermove", event => {
 video.addEventListener("pointerdown", event => {
   if (event.pointerType === "touch") return;
   const session = inputSession();
-  if (!session || ![0, 1, 2].includes(event.button)) return;
+  if (!session || session.permissions?.mouse === false || ![0, 1, 2].includes(event.button)) return;
   if (session.buttons.size && session.buttonPointerId !== event.pointerId) return;
   if (!Number.isInteger(event.buttons) || event.buttons < 0) return;
   const relative = document.pointerLockElement === video;
@@ -2219,7 +2276,7 @@ video.addEventListener("lostpointercapture", event => {
   if (session?.buttons.size && session.buttonPointerId === event.pointerId) releaseInput(session);
 });
 video.addEventListener("contextmenu", event => {
-  if (inputSession()) event.preventDefault();
+  if (inputSession()?.permissions?.mouse !== false && inputSession()) event.preventDefault();
 });
 function nativeWheelDelta(event, remainder) {
   const multiplier = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1;
@@ -2244,7 +2301,7 @@ function nativeWheelDelta(event, remainder) {
 
 video.addEventListener("wheel", event => {
   const session = inputSession();
-  if (!session || document.activeElement !== video) return;
+  if (!session || session.permissions?.mouse === false || document.activeElement !== video) return;
   const relative = document.pointerLockElement === video;
   const position = relative ? {} : point(event);
   if (!position) return;
@@ -2265,7 +2322,7 @@ document.addEventListener("keydown", event => {
 
 video.addEventListener("keydown", event => {
   const session = inputSession();
-  if (!session || event.isComposing || !event.code) return;
+  if (!session || session.permissions?.keyboard === false || event.isComposing || !event.code) return;
   event.preventDefault();
   if (event.code === "KeyV" && event.ctrlKey && !event.altKey && session.features.clipboardSync) {
     if (!event.repeat) pasteClipboard(session);
@@ -2276,7 +2333,7 @@ video.addEventListener("keydown", event => {
 
 video.addEventListener("keyup", event => {
   const session = inputSession();
-  if (!session || event.isComposing || !event.code) return;
+  if (!session || session.permissions?.keyboard === false || event.isComposing || !event.code) return;
   event.preventDefault();
   send(session, { type: "key", code: event.code, pressed: false });
 });
@@ -3728,3 +3785,6 @@ class MobileControls {
 }
 mobileUI = new MobileControls();
 desktopControls(active);
+
+serverField.addEventListener('input', hideConnectionHelp);
+document.querySelector('#connection-help-dismiss')?.addEventListener('click', hideConnectionHelp);
