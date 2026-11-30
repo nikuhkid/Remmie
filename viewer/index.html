@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="referrer" content="no-referrer"><title>Breach Protocol</title>
-  <link rel="stylesheet" href="./style.css?v=all-modes-files-1">
-  <script type="module" src="./app.js?v=all-modes-files-1"></script>
+  <link rel="stylesheet" href="./style.css?v=profile-fallback-test-1">
+  <script type="module" src="./app.js?v=profile-fallback-test-1"></script>
 </head>
 <body class="breach-locked">
   <section id="breach-gate" aria-labelledby="breach-title">
@@ -132,6 +132,7 @@
         <label for="video-codec">Video codec</label>
         <select id="video-codec" disabled><option value="auto">Automatic</option></select>
         <p id="codec-status" class="help">Host support is checked when connecting.</p>
+        <p id="profile-fallback-status" class="help">Automatic follows the selected profile’s encoder order. VP8 remains available manually.</p>
         <p id="av1-probe-status" class="help"></p>
         <label for="video-resolution">Stream resolution</label>
         <select id="video-resolution" disabled><option value="1280x720">1280×720</option></select>
@@ -213,7 +214,7 @@
         <button id="speed-copy" type="button" disabled>Copy speed result</button>
       </div>
       <pre id="speed-summary" tabindex="0" role="status">Connect to a compatible host to test speed.</pre>
-      <p class="help">Measure host → viewer over this WebRTC connection, including TURN when in use. Up to 5 seconds and 64 MiB of dummy data. May briefly affect the stream. This measures data-channel throughput under current load; it does not guarantee a sustainable video bitrate.</p>
+      <p class="help">After connecting, Remmie measures host → viewer over WebRTC, including TURN, and applies a video target ceiling within the host and decoder limits. Up to 5 seconds and 64 MiB of dummy data; cancel below. Congestion feedback can request less. This loaded throughput does not guarantee sustainable video bitrate. Recent measurements are reused during codec handover.</p>
       <div class="toolbar">
         <button id="bandwidth-start" type="button" disabled>Measure WebRTC bandwidth</button>
         <button id="bandwidth-cancel" type="button" disabled>Cancel bandwidth measurement</button>

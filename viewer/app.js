@@ -621,6 +621,40 @@ const RemmieConnections = (() => {
   return {names,homeOrigin,gatewayOrigin,endpoint,Plan,Method,relayConfiguration,retryPolicy};
 })();
 
+// Profile recovery policy: no DOM access, bounded observations, no automatic VP8.
+const RemmieProfilePolicy = (() => {
+  const codecs={'h264-hardware':'H264','h264-software':'H264',av1:'AV1',vp9:'VP9',vp8:'VP8'};
+  class Recovery {
+    constructor(profile,order,support={}) {this.profile=profile;this.order=order.filter(key=>codecs[key]&&key!=='vp8').slice(0,4);this.support={...support};this.cursor=-1;this.requested=null;this.samples=[];this.quietUntil=0;this.nextAllowed=0;}
+    adopt(route,now) {const i=this.order.indexOf(route);if(i>=0){this.cursor=Math.max(this.cursor,i);this.requested=route;}this.samples=[];this.quietUntil=now+6000;}
+    observe(sample,target,now,paused=false) {
+      if(paused||now<this.quietUntil){this.samples=[];return false;}
+      if(!Number.isFinite(sample?.fps)||!Number.isFinite(target)||target<=0){this.samples=[];return false;}
+      if(this.samples.length && now-this.samples.at(-1).at>6000)this.samples=[];
+      const bad=sample.fps<target*.65 || sample.freezes>0 ||
+        (sample.decodeMs>1000/target && sample.fps<target*.9) ||
+        (sample.jitterBufferMs>200 && sample.fps<target*.85);
+      this.samples.push({bad,at:now});this.samples=this.samples.slice(-4);
+      return now>=this.nextAllowed && this.samples.length===4 && this.samples.every(s=>s.bad) && now-this.samples[0].at>=5500;
+    }
+    advance(route,now,hard=false) {
+      if(!hard && now<this.nextAllowed)return null;
+      this.cursor=Math.max(this.cursor,this.order.indexOf(route));
+      for(let i=this.cursor+1;i<this.order.length;i++) {
+        const key=this.order[i];if(key==='vp8'||this.support[key]!==true)continue;
+        this.cursor=i;this.requested=key;this.nextAllowed=now+20000;this.quietUntil=now+6000;this.samples=[];return key;
+      }
+      this.nextAllowed=now+20000;this.samples=[];return null;
+    }
+  }
+  function budget(probeMbps,mediaMbps,ceiling) {
+    if(![probeMbps,mediaMbps,ceiling].every(Number.isFinite)||probeMbps<=0||mediaMbps<0||ceiling<=0)return null;
+    const value=Math.min(ceiling,(probeMbps+mediaMbps)*.7-.5);
+    return value>=.25?Math.floor(value*1e6)/1e6:null;
+  }
+  return {Recovery,codecs,budget};
+})();
+
 const form = document.querySelector("#connect-form");
 const serverField = document.querySelector("#server");
 const serverLabel = document.querySelector("#server-label");
@@ -924,6 +958,7 @@ else {
 }
 
 function videoCodecSupported(codec, name) {
+  if(name==="H264-hardware")name="H264";
   if (codec.mimeType.toLowerCase() !== `video/${name}`.toLowerCase()) return false;
   const params = new URLSearchParams((codec.sdpFmtpLine || "").trim().replace(/\s*;\s*/g, "&"));
   if (name === "VP9") return Number(params.get("profile-id") || 0) === 0;
@@ -1094,6 +1129,134 @@ function releaseInput(session) {
   if (session.authorized) send(session, { type: "release" });
 }
 
+function prepareProfileRecovery(session,config,profile) {
+  session.routeSupport=config.videoRouteSupport || null;
+  session.profileRouteOrders=config.profileRoutes || null;
+  if(selectedCodec!=='auto'||config.profileAutomatic===false||!Array.isArray(config.profileRoutes?.[profile]))return null;
+  let policy=session.intent.profileRecovery;
+  if(!policy || policy.profile!==profile)policy=session.intent.profileRecovery=new RemmieProfilePolicy.Recovery(profile,config.profileRoutes[profile]);
+  policy.support=Object.fromEntries(policy.order.map(key=>[key,config.videoRouteSupport?.[key]===true &&
+    session.codecs.includes(RemmieProfilePolicy.codecs[key]) && session.receiveProbes?.[RemmieProfilePolicy.codecs[key]]?.status!=='unsupported']));
+  if(!policy.requested){policy.requested=policy.order.find(key=>policy.support[key]) || null;policy.cursor=policy.order.indexOf(policy.requested);}
+  session.profileRecovery=policy;return policy.requested;
+}
+
+function profileFallbackStatus(session,detail='') {
+  const target=document.querySelector('#profile-fallback-status');if(!target)return;
+  const labels={'h264-hardware':'H264 · Hardware','h264-software':'H264 · Software',av1:'AV1',vp9:'VP9'};
+  if(!session?.authorized){target.textContent='Automatic follows the selected profile’s encoder order. VP8 remains available manually.';return;}
+  if(!session.automaticProfile){target.textContent='Explicit codec preference active; automatic profile fallback is paused.';return;}
+  target.textContent=(session.readyMessage?.profileRouteOrder || []).map(key=>labels[key] || key).join(' → ')+
+    ` · Current: ${labels[session.videoRoute] || session.videoCodec}. `+
+    (detail || (session.profile==='office'?'Office has no automatic alternate codec.':'Watching sustained frame delivery, freezes and decode delay.'));
+}
+
+function advanceAutomaticProfile(session,reason,hard=false) {
+  if(active!==session || !session.authorized || !session.automaticProfile || selectedCodec!=='auto' ||
+    !session.profileRecovery || !desired || session.handoverFrom || session.bandwidthRun || session.fileBusy || session.pendingControl)return false;
+  const next=session.profileRecovery.advance(session.videoRoute,performance.now(),hard);
+  if(!next){profileFallbackStatus(session,'No further automatic fallback is available. Manual codec selection remains available.');return false;}
+  profileFallbackStatus(session,`${reason} Preparing the next encoder; keeping the current stream until its replacement decodes.`);
+  connect(desired.password,desired,session);return true;
+}
+
+function observeProfilePerformance(session,sample) {
+  if(active!==session || !session.automaticProfile || !session.profileRecovery || selectedCodec!=='auto')return;
+  const paused=document.hidden || !session.presented || session.handoverFrom || session.displayUnavailable ||
+    session.bandwidthRun || session.probing || session.fileBusy || session.pendingControl || session.speedRun;
+  if(session.profileRecovery.observe(sample,session.effectiveFPS || 30,performance.now(),!!paused))
+    advanceAutomaticProfile(session,'Sustained poor frame delivery detected.');
+}
+
+async function receivedMediaSnapshot(session) {
+  let timer;
+  try {
+    const report=await Promise.race([session.peer.getStats(),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1000);})]);
+    if(!report)return null;
+    return {at:performance.now(),bytes:[...report.values()].filter(s=>s.type==='inbound-rtp' && !s.isRemote && ['video','audio'].includes(s.kind || s.mediaType))
+      .reduce((sum,s)=>sum+(Number.isFinite(s.bytesReceived)?s.bytesReceived:0),0)};
+  }catch{return null;}finally{clearTimeout(timer);}
+}
+
+function applyBandwidthBudget(session,id,mediaBps,receivedSeconds,receiverLimit) {
+  if(session.pendingControl)return Promise.reject(Error('A desktop operation is still in progress.'));
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{if(session.budgetApply?.id===id){session.budgetApply=null;completeControl(session);reject(Error('Bandwidth application timed out.'));}},14000);
+    session.budgetApply={id,resolve:result=>{clearTimeout(timer);resolve(result);},reject:error=>{clearTimeout(timer);reject(error);}};
+    requestControl(session,{type:'bandwidth-apply',id,mediaBps,receivedSeconds,receiverLimit});
+  });
+}
+
+async function receiverBudgetLimit(session,budget) {
+  const codec=session.readyMessage?.videoCodec || session.videoCodec;
+  const configuration=session.receiveConfigurations?.[codec] || {width:video.videoWidth,height:video.videoHeight,fps:session.effectiveFPS};
+  let value=budget,prediction='unknown';
+  for(let attempt=0;attempt<7 && value>=.25;attempt++) {
+    prediction=await decoderBudgetPrediction(codec,configuration,value);
+    if(prediction!=='unsupported')return {value,prediction};
+    value/=2;
+  }
+  return {value:null,prediction};
+}
+
+async function runBandwidthBudget(session,automatic=false) {
+  if(active!==session || !session.authorized || session.bandwidthRun || !session.features.bandwidthProbe)return;
+  const run={abort:new AbortController()};session.bandwidthRun=run;
+  const stopped=()=>run.abort.abort();session.abort.signal.addEventListener('abort',stopped,{once:true});
+  bandwidthSummary.textContent=automatic?'Automatically measuring bandwidth after resolution/FPS selection…':'Measuring host → viewer through WebRTC…';desktopControls(session);
+  try {
+    const before=await receivedMediaSnapshot(session);
+    const result=await measureWebRTCBandwidth(session,{signal:run.abort.signal});
+    const after=await receivedMediaSnapshot(session);
+    if(active!==session || run.abort.signal.aborted)throw Error('Connection changed; bandwidth result discarded.');
+    const mediaMbps=before && after && after.at>before.at?Math.max(0,after.bytes-before.bytes)*8/(after.at-before.at)/1000:0;
+    const limit=Math.min((session.videoProbeLimits?.bitrate || 20000000)/1e6,
+      (session.readyMessage?.videoLimits?.bitrate || Infinity)/1e6);
+    const budget=RemmieProfilePolicy.budget(result.mbps,mediaMbps,limit);
+    const receiver=budget?await receiverBudgetLimit(session,budget):{value:null,prediction:'unknown'};
+    if(active!==session || run.abort.signal.aborted)throw Error('Connection changed; bandwidth result discarded.');
+    let applied=null;
+    if(receiver.value && session.features.automaticBandwidthBudget)
+      applied=await applyBandwidthBudget(session,result.id,Math.round(mediaMbps*1e6),result.seconds,Math.floor(receiver.value*1e6));
+    session.bandwidthResult={...result,mediaMbps,applied};
+    bandwidthSummary.textContent=`WebRTC host → viewer test: ${result.mbps.toFixed(2)} Mbps · ${(result.bytes/1024**2).toFixed(2)} MiB in ${result.seconds.toFixed(2)}s\n`+
+      `Concurrent received media: ${mediaMbps.toFixed(2)} Mbps. Path: ${result.connectionMethod}.\n`+
+      (applied?`Applied video target ceiling: ${(applied.bps/1e6).toFixed(2)} Mbps. Congestion feedback can request less.\n`:
+        receiver.value?`Suggested video budget: ${receiver.value.toFixed(2)} Mbps. This host cannot apply it.\n`:'No usable measured/decoder headroom; existing congestion control retained.\n')+
+      `Decoder prediction at this resolution/FPS/budget: ${receiver.prediction}.\n`+
+      'This is loaded data-channel throughput, not guaranteed sustainable video bitrate or input-to-screen latency.';
+  }catch(error){if(active===session)bandwidthSummary.textContent=error.message || 'Bandwidth measurement failed; existing rate control retained.';}
+  finally {
+    session.abort.signal.removeEventListener('abort',stopped);if(session.bandwidthRun===run)session.bandwidthRun=null;
+    if(session.profileRecovery){session.profileRecovery.samples=[];session.profileRecovery.quietUntil=performance.now()+6000;}
+    desktopControls(active);
+  }
+}
+
+function startProfileServices(session) {
+  session.videoRoute=session.readyMessage?.videoRoute || null;
+  session.automaticProfile=session.readyMessage?.automaticProfile===true;
+  session.profileRecovery?.adopt(session.videoRoute,performance.now());profileFallbackStatus(session);
+  if(!session.features.automaticBandwidthBudget)return;
+  const cached=session.readyMessage?.bandwidthBudget;
+  if(cached?.bps) {
+    bandwidthSummary.textContent=`Reused measured video target ceiling: ${(cached.bps/1e6).toFixed(2)} Mbps, within the new codec's limits. Congestion feedback can request less.`;
+    receiverBudgetLimit(session,cached.bps/1e6).then(async result=>{
+      if(active===session && result.value && result.value*1e6<cached.bps)
+        await applyBandwidthBudget(session,cached.id,0,1,Math.floor(result.value*1e6));
+    }).catch(error=>{if(active===session)bandwidthSummary.textContent=error.message;});
+    return;
+  }
+  const attempt=()=>{
+    if(active!==session)return;
+    if(document.hidden || session.handoverFrom || session.pendingControl || session.fileBusy || session.probing || session.speedRun || measurement?.session===session) {
+      session.autoBudgetTimer=setTimeout(attempt,2000);return;
+    }
+    runBandwidthBudget(session,true);
+  };
+  session.autoBudgetTimer=setTimeout(attempt,1200);
+}
+
 function finish(session, message, state = "idle", tellHost = false, recover = false) {
   if (active !== session) return;
   connectionAttempt(session,state==='error'||recover?'failed':'cancelled',session.methodHttpStatus);
@@ -1121,6 +1284,10 @@ function finish(session, message, state = "idle", tellHost = false, recover = fa
       showDesktop(previous);
       connectionAttempt(previous,'connected');
       document.querySelector("#codec-status").textContent = `Kept ${previous.videoCodec}: ${message}`;
+      if(session.nextProfileRoute && desired===session.intent) {
+        selectedProfile=session.profileRecovery.profile;
+        Promise.resolve(methodCleanup).finally(()=>{if(active===previous && desired===session.intent)connect(session.intent.password,session.intent,previous);});
+      }
       return;
     }
     finish(previous, message, state, tellHost, recover);
@@ -1176,6 +1343,11 @@ function finish(session, message, state = "idle", tellHost = false, recover = fa
   connectButton.disabled = false;
   disconnectButton.disabled = true;
   serverField.disabled = passwordField.disabled = false;
+  if(session.nextProfileRoute && desired===session.intent) {
+    show('Trying the next profile encoder…','connecting');
+    Promise.resolve(methodCleanup).finally(()=>{if(desired===session.intent && !active)connect(session.intent.password,session.intent);});
+    return;
+  }
   if(recover && !session.presented && !session.retryCurrentOnly && desired===session.intent && session.connectionPlan.next()) {
     show('Connecting to your desktop…','connecting');
     Promise.resolve(methodCleanup).finally(()=>{if(desired===session.intent && !active)connect(session.intent.password,session.intent);});
@@ -1388,6 +1560,7 @@ function updatePerformance(session, report) {
     (session.hostTimings ? ` · ${session.hostTimings.backend} capture ${number(session.hostTimings.capture?.median_ms)} ms · encode ${number(session.hostTimings.encode?.median_ms)} ms` : "");
   if (Number.isFinite(sample.packetLossPercent) && Number.isFinite(sample.jitterBufferMs))
     send(session,{type:"receiver-report",loss:sample.packetLossPercent,buffer:sample.jitterBufferMs});
+  observeProfilePerformance(session,sample);
   if (measurement?.session === session) {
     measurement.samples.push(sample);
     const remaining = Math.max(0, 60 - (performance.now() - measurement.started) / 1000);
@@ -1510,10 +1683,17 @@ async function connect(password, intent = null, previous = null) {
     if (config.audio === true) peer.addTransceiver("audio", {direction: "recvonly"});
     const browserCodecs = globalThis.RTCRtpReceiver?.getCapabilities("video")?.codecs || [];
     session.codecs = (config.videoCodecs || []).filter(name => browserCodecs.some(c => videoCodecSupported(c, name)));
-    codecSelect.replaceChildren(new Option("Automatic", "auto"), ...session.codecs.map(name =>
-      new Option(config.videoEncoders?.[name] ? `${name} · ${config.videoEncoders[name]}` : name, name)));
-    if (!session.codecs.includes(selectedCodec)) selectedCodec = "auto";
+    session.supportsProfileRoutes=!!config.profileRoutes;
+    const options=session.codecs.flatMap(name=>name==='H264' && session.supportsProfileRoutes ? [
+      ...(config.videoRouteSupport?.['h264-software']?[new Option('H264 · Software','H264')]:[]),
+      ...(config.videoRouteSupport?.['h264-hardware']?[new Option('H264 · Hardware','H264-hardware')]:[])]:
+      [new Option(name==='VP8'?'VP8 · Manual only':config.videoEncoders?.[name]?`${name} · ${config.videoEncoders[name]}`:name,name)]);
+    codecSelect.replaceChildren(new Option('Automatic','auto'),...options);
+    if(selectedCodec!=='auto' && !options.some(option=>option.value===selectedCodec))selectedCodec='auto';
     session.requestedCodec = selectedCodec;
+    session.requestedCodecName=selectedCodec==='H264-hardware'?'H264':selectedCodec;
+    session.manualH264Encoder=session.supportsProfileRoutes && session.requestedCodecName==='H264'?
+      (selectedCodec==='H264-hardware'?'hardware':'software'):null;
     codecSelect.value = selectedCodec;
     document.querySelector("#codec-status").textContent = session.codecs.length
       ? "Available on both devices. A new codec is prepared before swapping streams."
@@ -1590,6 +1770,8 @@ async function connect(password, intent = null, previous = null) {
         session.profile = message.profile || "general";
         session.effectiveFPS = message.fps;
         session.readyMessage = message;
+        session.videoRoute=message.videoRoute || null;
+        session.automaticProfile=message.automaticProfile===true;
         selectedProfile = session.profile;
         profileSelect.value = message.profile || "general";
         applyModeDetails(session, message);
@@ -1741,6 +1923,7 @@ async function connect(password, intent = null, previous = null) {
         completeControl(session);
         controlStatus.textContent = "The remote clipboard was updated.";
       } else if (message?.type === "control-error" && session.authorized) {
+        if(message.operation==='bandwidth-apply' && session.budgetApply){const pending=session.budgetApply;session.budgetApply=null;pending.reject(Error(message.message));}
         if (message.operation==="probe-start") { session.probing=false;document.querySelector("#input-probe-status").textContent=message.message; }
         if (message.operation === "clipboard-sync") {
           if (session.clip) session.clip.pending = null;
@@ -1767,7 +1950,15 @@ async function connect(password, intent = null, previous = null) {
       } else if (session.authorized && (message?.type==="capture-retry" ||
                  (message?.type==="error" && message.message==="Desktop capture failed. Check that the display is available."))) {
         finish(session,"The display is temporarily unavailable.","connecting",true,true);
+      } else if(message?.type==='bandwidth-applied' && session.authorized) {
+        completeControl(session);session.appliedBandwidthBudget=message.bps;
+        const pending=session.budgetApply;session.budgetApply=null;if(pending?.id===message.id)pending.resolve(message);
       } else if (message?.type === "codec-error" && session.authorized) {
+        if(message.profileFallback && session.automaticProfile && selectedCodec==='auto') {
+          if(session.handoverFrom){finish(session,message.message,'error');setTimeout(()=>advanceAutomaticProfile(active,'The candidate encoder failed.',true),1000);}
+          else advanceAutomaticProfile(session,message.message,true);
+          return;
+        }
         selectedCodec = "auto";
         selectedFPS = Math.min(selectedFPS || 20, 30);
         finish(session, message.message, "connecting", true, true);
@@ -1777,7 +1968,7 @@ async function connect(password, intent = null, previous = null) {
         show(message.message, "error");
       }
     });
-    const probeNames=selectedCodec==='auto'?session.codecs:[selectedCodec];
+    const probeNames=selectedCodec==='auto'?session.codecs:[session.requestedCodecName];
     const predictions=await Promise.all(probeNames.map(name=>probeReceiveCapabilities(name,
       globalThis.navigator?.mediaCapabilities,session.videoProbeLimits)));
     session.receiveProbes=Object.fromEntries(predictions.map(p=>[p.codec,p]));
@@ -1788,9 +1979,10 @@ async function connect(password, intent = null, previous = null) {
     const wanted={...session.videoProbeLimits,...(dimensions?{width:Number(dimensions[1]),height:Number(dimensions[2])}:{}),fps:targetFPS};
     session.receiveConfigurations=Object.fromEntries(predictions.map(p=>[p.codec,selectReceiveConfiguration(p,wanted)]));
     const unsupported=new Set(predictions.filter(p=>p.status==='unsupported').map(p=>p.codec));
-    if(selectedCodec!=='auto' && unsupported.has(selectedCodec))throw Error(`No smooth ${selectedCodec} configuration was confirmed.`);
+    if(selectedCodec!=='auto' && unsupported.has(session.requestedCodecName))throw Error(`No smooth ${selectedCodec} configuration was confirmed.`);
     if(unsupported.size)transceiver.setCodecPreferences(browserCodecs.filter(c=>
       !unsupported.has(c.mimeType.split('/')[1]) && (selectedCodec==='auto' || videoCodecSupported(c,selectedCodec) || c.mimeType.toLowerCase()==='video/rtx')));
+    session.requestedVideoRoute=prepareProfileRecovery(session,config,profile);
     session.av1Probe=session.receiveProbes.AV1 || {status:'unknown',configurations:[]};
     session.av1Configuration=session.receiveConfigurations.AV1 || null;
     const av1Level=session.av1Configuration?.level || 5;
@@ -1810,7 +2002,10 @@ async function connect(password, intent = null, previous = null) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({...peer.localDescription.toJSON(), connectionAttempt:session.connectionMethod.id, cancelKey:session.connectionMethod.cancelKey, ...(previous ? {handover:previous.handoverToken} : {}),
-        ...(selectedProfile ? {profile:selectedProfile} : {}), codec:selectedCodec,
+        ...(selectedProfile ? {profile:selectedProfile} : {}), codec:session.requestedCodecName,
+         ...(session.supportsProfileRoutes?{profileRoutesVersion:1}:{}),
+         ...(session.requestedVideoRoute?{videoRoute:session.requestedVideoRoute}:{}),
+         ...(session.manualH264Encoder?{h264Encoder:session.manualH264Encoder}:{}),
          receiveConfigs:Object.fromEntries(Object.entries(session.receiveConfigurations).filter(([,c])=>c).map(([name,c])=>[name,{width:c.width,height:c.height,fps:c.fps}])),
          ...(session.av1Configuration ? {av1Receive:{width:session.av1Configuration.width,
            height:session.av1Configuration.height,fps:session.av1Configuration.fps}} : {}),
@@ -1824,6 +2019,12 @@ async function connect(password, intent = null, previous = null) {
       await peer.setRemoteDescription(answer);
     }
   } catch (error) {
+    // Encoder setup failures advance the bounded profile order on the same
+    // network path. Authentication and network failures keep their own policy.
+    if(error.status===502 && selectedCodec==='auto' && session.profileRecovery) {
+      session.nextProfileRoute=session.profileRecovery.advance(session.requestedVideoRoute,performance.now(),true);
+      if(session.nextProfileRoute){session.methodHttpStatus=error.status;finish(session,error.message,'error');return;}
+    }
     const retry = RemmieConnections.retryPolicy(session.connectionMethod.method,error.status,session.intent.connected);
     session.retryCurrentOnly=retry.sameMethodOnly;
     session.methodHttpStatus=error.status;
@@ -1858,6 +2059,7 @@ function showDesktop(session) {
     session.intent.lastSuccessfulMethod=session.connectionMethod.method;
     session.intent.plan=session.connectionPlan;
     connectionAttempt(session,'connected');
+    startProfileServices(session);
   }
   desktopControls(session);
   updatePerformanceConnection(session);
@@ -2225,11 +2427,14 @@ codecSelect.addEventListener("change", () => {
   const session = active;
   if (!session?.authorized || !desired || session.handoverFrom || session.probing || session.fileBusy || session.speedRun) return;
   selectedCodec = codecSelect.value;
+  session.intent.profileRecovery=null;
   if (session.handoverToken) connect(desired.password, desired, session);
   else finish(session, "Applying the video codec.", "connecting", true, true);
 });
 
 function disposeSession(session) {
+  clearTimeout(session.autoBudgetTimer);
+  if(session.budgetApply){session.budgetApply.reject(Error('Connection ended'));session.budgetApply=null;}
   session.bandwidthRun?.abort.abort();
   session.speedRun?.abort.abort();
   session.speedToken = "";
@@ -2264,12 +2469,14 @@ profileSelect.addEventListener("change",()=>{
   const session=active;
   if (!session?.authorized || session.handoverFrom || session.fileBusy || session.probing || session.speedRun) return;
   selectedProfile=profileSelect.value;
+  session.intent.profileRecovery=null;
   if (session.features.profileDefaults && session.handoverToken) connect(desired.password,desired,session);
   else requestControl(session,{type:"video-settings",profile:selectedProfile});
 });
 document.querySelector("#mode-reset").addEventListener("click",()=>{
   if (!active?.authorized || active.handoverFrom || active.fileBusy || active.probing || active.speedRun) return;
   selectedCodec="auto";selectedFPS=null;receiverOverride=false;smoothingOverride=false;
+  desired.profileRecovery=null;
   connect(desired.password,desired,active);
 });
 
@@ -2472,7 +2679,7 @@ function measureWebRTCBandwidth(session, {signal,onProgress=()=>{}} = {}) {
             if(began===null || !bytes || value.bytes!==bytes || !Number.isFinite(value.seconds) || value.seconds<=0 || value.seconds>8)
               throw Error('The bandwidth measurement was incomplete.');
             const seconds=Math.max(value.seconds,(performance.now()-began)/1000);
-            finish(null,{bytes,seconds,mbps:bytes*8/seconds/1e6,
+            finish(null,{id,bytes,seconds,mbps:bytes*8/seconds/1e6,
               reason:value.reason,transport:'WebRTC reliable data channel',streamContinued:true,
               connectionMethod:session.connectionMethod?.method || 'unknown'});
           }
@@ -2514,34 +2721,7 @@ async function decoderBudgetPrediction(codec, configuration, mbps, capabilities=
 
 async function av1BudgetPrediction(configuration,mbps,capabilities=globalThis.navigator?.mediaCapabilities){return decoderBudgetPrediction('AV1',configuration,mbps,capabilities);}
 
-bandwidthStart?.addEventListener('click',async()=>{
-  const session=active;
-  if(!session?.authorized || !session.features.bandwidthProbe || bandwidthStart.disabled)return;
-  const run={abort:new AbortController()};session.bandwidthRun=run;
-  const stopped=()=>run.abort.abort();session.abort.signal.addEventListener('abort',stopped,{once:true});
-  bandwidthSummary.textContent='Measuring host → viewer through WebRTC…';desktopControls(session);
-  try {
-    const result=await measureWebRTCBandwidth(session,{signal:run.abort.signal});
-    if(active!==session)throw Error('The connection changed; the result was discarded.');
-    session.bandwidthResult=result;
-    const limit=Math.min((session.videoProbeLimits?.bitrate || 20000000)/1e6,
-      session.readyMessage?.videoCodec==='AV1'?(session.readyMessage.videoLimits?.bitrate || 10000000)/1e6:Infinity);
-    const budget=provisionalVideoBudget(result.mbps,limit);
-    const codec=session.readyMessage?.videoCodec || session.requestedCodec;
-    const prediction=budget?await decoderBudgetPrediction(codec,session.receiveConfigurations?.[codec],budget):'unknown';
-    if(active!==session || run.abort.signal.aborted)throw Error('The connection changed or the measurement was cancelled.');
-    bandwidthSummary.textContent=`WebRTC host → viewer: ${result.mbps.toFixed(2)} Mbps · ${(result.bytes/1024**2).toFixed(2)} MiB in ${result.seconds.toFixed(2)}s\n`+
-      `Path: ${result.connectionMethod}. Reliable data-channel throughput with the stream running.\n`+
-      (budget?`Provisional video budget: ${budget.toFixed(2)} Mbps, within host/codec limits. Not applied.\n`:'Insufficient measured headroom for a video budget.\n')+
-      `${codec} decoder prediction at that budget: ${prediction}. Network throughput and decoding are separate.\n`+
-      'Not maximum ISP speed, raw UDP capacity, guaranteed video bitrate or input-to-screen latency.';
-  } catch(error) {if(active===session)bandwidthSummary.textContent=error.message || 'Bandwidth measurement failed.';}
-  finally {
-    session.abort.signal.removeEventListener('abort',stopped);
-    if(session.bandwidthRun===run)session.bandwidthRun=null;
-    desktopControls(active);
-  }
-});
+bandwidthStart?.addEventListener('click',()=>{if(active && !bandwidthStart.disabled)runBandwidthBudget(active,false);});
 bandwidthCancel?.addEventListener('click',()=>active?.bandwidthRun?.abort.abort());
 // End WebRTC bandwidth helpers.
 
