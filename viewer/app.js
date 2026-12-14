@@ -518,29 +518,16 @@ await waitForBreachUnlock();
 
 // --- Existing Remmie viewer (unchanged) ---
 
-// Bundled into app.js. Startup uses direct HTTPS first, then the fixed Worker.
+// Direct host signaling only. Worker-assisted fallback is archived in the vault.
 const RemmieConnections = (() => {
-  const names = Object.freeze({direct:'Direct (UDP)', 'turn-tcp':'TURN/TCP'});
-  const homeOrigin = 'https://nikuhkid.ddns.net';
-  const gatewayOrigin = 'https://remmie-health-probe.fabmigfarcos.workers.dev';
-  const prefix = '/api/relay/remmie-local-connection-v1/';
+  const names = Object.freeze({direct:'Direct (UDP)'});
   const token = () => crypto.randomUUID().replaceAll('-', '');
 
-  function endpoint(server, password) {
-    const url = new URL(server);
-    if (url.origin !== homeOrigin || !['/','/api','/api/'].includes(url.pathname) || url.username || url.password || url.search || url.hash)
-      return null;
-    return {url:new URL(prefix,gatewayOrigin).href,password,key:null,expires:0};
-  }
-
   class Plan {
-    constructor(server, password) {
-      this.relay=endpoint(server,password);
-      this.methods=this.relay?['direct','turn-tcp']:['direct'];
-      this.index=0;this.attempts=[];
+    constructor() {
+      this.methods=['direct'];this.index=0;this.attempts=[];
     }
-    current(){return this.methods[this.index];}
-    next(){if(this.index+1>=this.methods.length)return false;this.index++;return true;}
+    current(){return 'direct';}
     reset(){this.index=0;}
     record(id,method,stage,httpStatus){
       this.attempts=this.attempts.filter(row=>row.id!==id);
@@ -549,76 +536,19 @@ const RemmieConnections = (() => {
     }
   }
 
-  function timeoutSignal(parent,milliseconds=30000){
-    const controller=new AbortController();
-    const cancel=()=>controller.abort(parent.reason);
-    if(parent?.aborted)cancel();else parent?.addEventListener('abort',cancel,{once:true});
-    const timer=setTimeout(()=>controller.abort(new DOMException('Connection timed out','TimeoutError')),milliseconds);
-    return {signal:controller.signal,close(){clearTimeout(timer);parent?.removeEventListener('abort',cancel);}};
-  }
-
-  function relayConfiguration(config){
-    return config?.iceTransportPolicy==='relay' && Array.isArray(config.iceServers) && config.iceServers.length>0 &&
-      config.iceServers.every(server=>{
-        if(!server || typeof server.username!=='string' || typeof server.credential!=='string')return false;
-        const urls=typeof server.urls==='string'?[server.urls]:server.urls;
-        return Array.isArray(urls) && urls.length>0 && urls.every(url=>typeof url==='string' && /^turn:[^?]+\?transport=tcp$/.test(url));
-      });
-  }
-
   function retryPolicy(method,status,established){
     if([409,429].includes(status))return {recover:!!established,sameMethodOnly:true};
     return {recover:method==='direct'||![400,401,403].includes(status),sameMethodOnly:false};
   }
 
   class Method {
-    constructor(method,relay){
-      if(!names[method])throw Error('Unknown connection method');
-      this.method=method;this.relay=relay;this.id=token();this.cancelKey=token();this.offered=false;
+    constructor(method){
+      if(method!=='direct')throw Error('Unknown connection method');
+      this.method=method;this.id=token();this.cancelKey=token();this.offered=false;
     }
-    async rpc(operation,payload={},parent){
-      if(!this.relay)throw Error('Automatic relay fallback is unavailable for this server.');
-      const deadline=timeoutSignal(parent);
-      try{
-        deadline.signal.throwIfAborted();
-        const authorize=async()=>{
-          const auth=await this.post('authorize',{password:this.relay.password},deadline.signal);
-          if(typeof auth?.key!=='string' || auth.key.length<32 || !Number.isInteger(auth.expiresIn) || auth.expiresIn<10)
-            throw Error('Invalid connection authorization response');
-          this.relay.key=auth.key;this.relay.expires=Date.now()+(auth.expiresIn-5)*1000;
-        };
-        if(!this.relay.key || this.relay.expires<Date.now())await authorize();
-        const request=()=>this.post('requests',{key:this.relay.key,method:'turn-tcp',operation,payload,attempt:this.id},deadline.signal);
-        let result;
-        try{result=await request();}
-        catch(error){
-          if(error.status!==401)throw error;
-          // Host restarts clear in-memory startup capabilities. Renew once;
-          // a denied password is still terminal and is never looped.
-          this.relay.key=null;this.relay.expires=0;
-          await authorize();result=await request();
-        }
-        if(!result || !Number.isInteger(result.status) || !result.body || typeof result.body!=='object' || Array.isArray(result.body))
-          throw Error('Invalid connection response');
-        if(result.status!==200)throw Object.assign(Error(result.body.error || 'Connection failed'),{status:result.status});
-        return result.body;
-      } finally{deadline.close();}
-    }
-    async post(path,value,signal){
-      const response=await fetch(new URL(path,this.relay.url),{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
-        body:JSON.stringify(value),signal,credentials:'omit',redirect:'error',cache:'no-store'});
-      const result=await response.json().catch(()=>({}));
-      if(!response.ok)throw Object.assign(Error(result.error || 'Connection service failed'),{status:response.status});
-      return result;
-    }
-    async cleanup(){
-      if(!this.offered || !this.relay)return;
-      const cleanup=new Method('turn-tcp',this.relay);cleanup.id=this.id;
-      const deadline=timeoutSignal(null,4000);
-      try{await cleanup.rpc('cancel',{cancelKey:this.cancelKey},deadline.signal);}catch{}finally{deadline.close();}
-    }
+    async cleanup(){}
   }
-  return {names,homeOrigin,gatewayOrigin,endpoint,Plan,Method,relayConfiguration,retryPolicy};
+  return {names,Plan,Method,retryPolicy};
 })();
 
 // Profile recovery policy: no DOM access, bounded observations, no automatic VP8.
@@ -738,14 +668,12 @@ function connectionAttempt(session, stage, httpStatus) {
 async function connectionRequest(session, base, operation, options={}) {
   const method=session.connectionMethod;
   if(operation==='offer')method.offered=true;
-  if(method.method!=='direct')return method.rpc(operation,options.body?JSON.parse(options.body):{},options.signal);
   return requestJSON(base,operation,options);
 }
 
 async function cleanupConnectionAttempt(session, recover = false) {
   const method=session.connectionMethod;
   if(!method?.offered || session.presented)return;
-  if(method.method!=='direct')return method.cleanup();
   const timeout=AbortSignal.timeout(2000);
   try { await requestJSON(session.base,'connection-cancel',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({attempt:method.id,cancelKey:method.cancelKey}),signal:timeout}); } catch {
@@ -1396,11 +1324,6 @@ function finish(session, message, state = "idle", tellHost = false, recover = fa
     Promise.resolve(methodCleanup).finally(()=>{if(desired===session.intent && !active)connect(session.intent.password,session.intent);});
     return;
   }
-  if(recover && !session.presented && !session.retryCurrentOnly && desired===session.intent && session.connectionPlan.next()) {
-    show('Connecting to your desktop…','connecting');
-    Promise.resolve(methodCleanup).finally(()=>{if(desired===session.intent && !active)connect(session.intent.password,session.intent);});
-    return;
-  }
   if(recover && !session.presented && desired===session.intent) {
     if(session.intent.connected) {
       session.connectionPlan.reset();
@@ -1667,7 +1590,7 @@ async function connect(password, intent = null, previous = null) {
     forgetConnection();
     serverField.value = base.href;
     let plan;
-    try {plan=new RemmieConnections.Plan(base.href,password);}
+    try {plan=new RemmieConnections.Plan();}
     catch(error){show(error.message,'error');return;}
     desired = intent = { password, server: base.href, connected: false, attempt: 0, plan };
   }
@@ -1690,7 +1613,7 @@ async function connect(password, intent = null, previous = null) {
     receiverOverride, receiverChoice:receiverBuffer.value,
     smoothingOverride, smoothingChecked:document.querySelector("#smooth-scale").checked,
   };
-  session.connectionMethod=new RemmieConnections.Method(session.connectionPlan.current(),session.connectionPlan.relay);
+  session.connectionMethod=new RemmieConnections.Method(session.connectionPlan.current());
   connectionAttempt(session,'starting');
   const video = previous ? document.createElement("video") : document.querySelector("#desktop");
   const audio = previous ? document.createElement("audio") : document.querySelector("#desktop-audio");
@@ -1720,12 +1643,10 @@ async function connect(password, intent = null, previous = null) {
     const signal = session.abort.signal;
     const config = await connectionRequest(session, base, "ice", { signal });
     session.videoProbeLimits=config.videoProbeLimits || {};
-    if(session.connectionMethod.method!=='direct' && !RemmieConnections.relayConfiguration(config))
-      throw Error('The selected relay media route is unavailable.');
     if (active !== session) return;
     connecting(session, "Preparing connection…",
       "The browser timed out preparing the connection.");
-    const peer = new RTCPeerConnection({ iceServers: config.iceServers, iceTransportPolicy:session.connectionMethod.method==='direct'?'all':'relay' });
+    const peer = new RTCPeerConnection({ iceServers: config.iceServers, iceTransportPolicy:'all' });
     session.peer = peer;
     const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
     if (config.audio === true) peer.addTransceiver("audio", {direction: "recvonly"});
