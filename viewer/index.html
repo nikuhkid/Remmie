@@ -86,7 +86,7 @@
       <p>The browser could not reach or verify this server. This can be caused by the address, routing, VPN, browser network permission or HTTPS certificate. Open the server to inspect the browser’s own explanation.</p>
       <div data-certificate-help hidden>
         <p>This private address may use the host’s own HTTPS certificate. If so, use Network → Export private HTTPS certificate on the host, verify its SHA-256 fingerprint, and explicitly trust that public certificate on this viewing device. Then try Connect again.</p>
-        <p>Use the HTTPS certificate, not the installer-signing certificate. This page cannot install or bypass certificate trust.</p>
+        <p>Use the host HTTPS certificate, which is separate from the installer-signing certificate. Certificate trust is configured on the viewing device.</p>
       </div>
       <p data-tailnet-help hidden>If this address belongs to Tailscale, both devices need tailnet access. You can use the host’s full .ts.net hostname instead; that route normally needs no private certificate import. The IP range alone does not verify a Tailscale identity.</p>
       <div class="connection-help-actions"><a target="_blank" rel="noopener noreferrer">Open server</a><button id="connection-help-dismiss" type="button">Dismiss</button></div>
