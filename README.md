@@ -21,6 +21,7 @@ Full-desktop access is the working implementation at this stage because desktop 
 - Keyboard and mouse input subject to the host's permissions, including fullscreen and immersive controls.
 - Phone layout and touch controls, including zoom, panning and remote typing on supported devices.
 - Text clipboard synchronisation when enabled by the host and permitted by the browser.
+- File upload and download in General and Office when allowed by the host.
 - Connection and stream measurements for investigating delivery rate, delay, frame delivery and audio stability.
 
 Feature availability depends on the host version, host settings and browser capabilities. The current implementation has project-level functional tests; performance varies with the actual devices, content and connection.

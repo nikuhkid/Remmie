@@ -179,6 +179,7 @@
         <p id="clipboard-status" role="status">Bidirectional text sync starts after connection and browser permission.</p>
         <button id="clipboard-enable" type="button" disabled>Allow clipboard access</button>
         <p class="help">Text only, up to 8 KiB. Keep this page in the foreground. Images and files use separate transfer.</p>
+        <div id="manual-clipboard-controls" hidden inert>
         <button id="clipboard-toggle" type="button" aria-expanded="false" disabled>Manual text transfer</button>
       <section id="clipboard-panel" hidden aria-label="Clipboard text">
         <label for="clipboard-text">Clipboard text · up to 8 KiB</label>
@@ -190,9 +191,10 @@
           <button id="clipboard-copy" type="button">Copy locally</button>
         </div>
       </section>
+      </div>
 
       </div></details>
-      <details id="file-transfer-menu" hidden inert><summary>Files</summary><div class="section-body">
+      <details id="file-transfer-menu"><summary>Files</summary><div class="section-body">
         <label for="file-upload">Upload to host</label><input id="file-upload" type="file" disabled>
         <p class="help">Saved in the host’s Downloads/Remmie. Existing files are kept.</p>
         <button id="file-pick" type="button" disabled>Choose a file on the host</button>
