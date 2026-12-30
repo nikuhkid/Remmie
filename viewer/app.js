@@ -1,4 +1,4 @@
-/* Remmie page entrance. This is a client-side gate, independent of host authentication. */
+/* Remmie page entrance disabled. This client-side gate is independent of host authentication.
 const BREACH_PASSWORD = Object.freeze({
   iterations: 600000,
   salt: '095b9fab3f8efb7dc9e5371d612b3540',
@@ -515,6 +515,7 @@ function waitForBreachUnlock() {
 
 
 await waitForBreachUnlock();
+*/
 
 // --- Existing Remmie viewer (unchanged) ---
 

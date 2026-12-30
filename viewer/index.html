@@ -2,11 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta name="referrer" content="no-referrer"><title>Breach Protocol</title>
+  <meta name="referrer" content="no-referrer"><title>Connect</title>
   <link rel="stylesheet" href="./style.css?v=certificate-input-1">
-  <script type="module" src="./app.js?v=direct-host-only-1"></script>
+  <script type="module" src="./app.js?v=direct-entry-1"></script>
 </head>
-<body class="breach-locked">
+<body>
+  <!-- Page entrance disabled.
   <section id="breach-gate" aria-labelledby="breach-title">
     <div class="breach-stages">
     <div class="breach-shell">
@@ -72,7 +73,8 @@
     <noscript><p class="breach-noscript">JavaScript is required to unlock this interface.</p></noscript>
   </section>
 
-  <header id="connection-card" data-breach-protected hidden inert>
+  -->
+  <header id="connection-card">
     <form id="connect-form">
       <label for="server">Server</label>
       <input id="server" type="text" required maxlength="2048" autocomplete="url" inputmode="url" autocapitalize="none" spellcheck="false">
@@ -92,7 +94,7 @@
       <div class="connection-help-actions"><a target="_blank" rel="noopener noreferrer">Open server</a><button id="connection-help-dismiss" type="button">Dismiss</button></div>
     </section>
   </header>
-  <main id="workspace" data-breach-protected hidden inert>
+  <main id="workspace">
     <div class="screen">
       <video id="desktop" autoplay muted playsinline tabindex="0" aria-label="Session display"></video>
       <audio id="desktop-audio" autoplay hidden></audio>
